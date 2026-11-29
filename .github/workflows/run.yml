@@ -1,0 +1,39 @@
+name: 24-7 Tarjima
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */6 * * *'
+
+permissions:
+  contents: write
+
+jobs:
+  translate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Fayllarni yuklab olish
+        uses: actions/checkout@v4
+
+      - name: Python sozlash
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Tarjimani ishga tushirish
+        env:
+          RELAY_API_KEYS: ${{ secrets.RELAY_API_KEYS }}
+          FREEMODEL_API_KEYS: ${{ secrets.FREEMODEL_API_KEYS }}
+          GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
+          GROQ_API_KEYS: ${{ secrets.GROQ_API_KEYS }}
+        run: python3 tarjima_github.py
+
+      - name: Natijani GitHub'ga saqlash
+        run: |
+          git config user.name "Tarjima Bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add alpaca_gpt4_uz.json qolgan_en.json
+          git commit -m "Tarjima yangilandi" || exit 0
+          git push
