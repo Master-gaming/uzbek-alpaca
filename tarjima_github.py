@@ -8,8 +8,8 @@ import urllib.request
 import urllib.error
 
 # ================= YOQISH / O'CHIRISH (True = Yoniq, False = O'chiq) =================
-USE_RELAY_GPT = True    # Codex Relay (gpt-6-luna)
-USE_FREEMODEL = True   # FreeModel (https://freemodel.in/v1)
+USE_RELAY_GPT = False    # Codex Relay (gpt-6-luna)
+USE_FREEMODEL = False   # FreeModel (https://freemodel.in/v1)
 USE_GEMINI    = True    # Google Gemini
 USE_GROQ      = True   # Groq (Qwen / GPT-OSS)
 # =====================================================================================
