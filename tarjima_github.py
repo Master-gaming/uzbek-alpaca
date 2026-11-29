@@ -8,10 +8,10 @@ import urllib.request
 import urllib.error
 
 # ================= YOQISH / O'CHIRISH (True = Yoniq, False = O'chiq) =================
-USE_RELAY_GPT = False    # Codex Relay (gpt-6-luna)
+USE_RELAY_GPT = False   # Codex Relay (gpt-6-luna)
 USE_FREEMODEL = False   # FreeModel (https://freemodel.in/v1)
 USE_GEMINI    = True    # Google Gemini
-USE_GROQ      = True   # Groq (Qwen / GPT-OSS)
+USE_GROQ      = True    # Groq (Qwen / GPT-OSS)
 # =====================================================================================
 
 # ================= API KALITLAR (GitHub Secrets'dan o'qiladi) =================
@@ -72,8 +72,28 @@ def set_status(worker_id: str, model: str = None, status: str = None, err: str =
         st["err"] = err[:38]
 
 
+def read_http_error(e: urllib.error.HTTPError) -> str:
+    """API serveridan kelgan aniq xato matnini o'qiydi."""
+    try:
+        raw = e.read().decode("utf-8", errors="ignore").strip()
+        if raw:
+            try:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    err = data.get("error", data)
+                    if isinstance(err, dict):
+                        msg = err.get("message") or str(err)
+                    else:
+                        msg = str(err)
+                    return msg.replace("\n", " ")[:180]
+            except Exception:
+                return raw.replace("\n", " ")[:180]
+    except Exception:
+        pass
+    return str(e.reason)
+
+
 def build_dashboard_text() -> str:
-    """Lock ichida faqat matn yig'adi (print lockdan tashqarida bo'ladi)."""
     done_total = len(translated_list)
     left_total = len(remaining_dict)
     elapsed_min = max((time.time() - start_time) / 60.0, 0.01)
@@ -104,7 +124,6 @@ def safe_save(path: str, data: list):
 
 
 def bg_save(snap_out: list, snap_rem: list):
-    """Fonda saqlaydi — boshqa ishchilarni umuman to'xtatmaydi."""
     with save_lock:
         safe_save(OUTPUT_JSON, snap_out)
         safe_save(SOURCE_JSON, snap_rem)
@@ -207,15 +226,14 @@ def call_openai_compatible(url: str, api_key: str, model: str, row: dict):
 def worker(provider: str, api_key: str, models: list, worker_id: str, start_idx: int = 0):
     global unsaved_count, session_done
     model_idx = start_idx
-    # Har bir model uchun alohida kutish taymeri (biri 429 bo'lsa, darhol keyingisiga o'tadi)
     cooldowns = {m: 0.0 for m in models}
+    prov_label = provider.upper()
 
     while not stop_event.is_set():
         if time.time() - start_time >= MAX_RUN_SECONDS:
             stop_event.set()
             break
 
-        # Bo'sh (limitda bo'lmagan) modelni tanlash
         now = time.time()
         chosen_model = None
         for _ in range(len(models)):
@@ -225,7 +243,6 @@ def worker(provider: str, api_key: str, models: list, worker_id: str, start_idx:
                 chosen_model = cand
                 break
 
-        # Faqat shu ishchining hamma modellari limitda bo'lsagina kutadi
         if chosen_model is None:
             wait_sec = max(min(cooldowns.values()) - now, 0.5)
             set_status(worker_id, status=f"LIMIT (429) {int(wait_sec)}s")
@@ -265,6 +282,8 @@ def worker(provider: str, api_key: str, models: list, worker_id: str, start_idx:
                 session_done += 1
                 worker_stats[worker_id]["done"] += 1
                 worker_stats[worker_id]["err"] = "-"
+                done_now = len(translated_list)
+                left_now = len(remaining_dict)
 
                 if unsaved_count >= SAVE_EVERY:
                     unsaved_count = 0
@@ -274,41 +293,46 @@ def worker(provider: str, api_key: str, models: list, worker_id: str, start_idx:
                 if session_done % PRINT_EVERY == 0:
                     dash_text = build_dashboard_text()
 
+            # Har bir tarjima natijasini provayder va to'liq model nomi bilan chiqaradi
+            print(f"[TARJIMA OK] [{prov_label} | {worker_id} | {chosen_model}] Tayyor: {done_now} | Qoldi: {left_now}", flush=True)
+
             if snap_out is not None:
                 threading.Thread(target=bg_save, args=(snap_out, snap_rem), daemon=True).start()
 
             if dash_text is not None:
                 print(dash_text, flush=True)
 
-            if provider in ("relay", "freemodel"):
-                time.sleep(0.05)
-            else:
-                time.sleep(0.3)
+            time.sleep(0.05 if provider in ("relay", "freemodel") else 0.3)
 
         except urllib.error.HTTPError as e:
             work_queue.put(row_id)
+            err_msg = read_http_error(e)
+            print(f"[XATO HTTP {e.code}] [{prov_label} | {worker_id} | {chosen_model}] -> {err_msg}", flush=True)
+
             if e.code == 401:
-                set_status(worker_id, status="TO'XTADI (401)", err="API key xato")
+                set_status(worker_id, status="TO'XTADI (401)", err=err_msg)
                 break
             elif e.code in (402, 403):
-                set_status(worker_id, status=f"TO'XTADI ({e.code})", err="Balans tugadi")
+                set_status(worker_id, status=f"TO'XTADI ({e.code})", err=err_msg)
                 break
             elif e.code == 404:
                 cooldowns[chosen_model] = time.time() + 300
-                set_status(worker_id, status="XATO (404)", err="Model topilmadi")
+                set_status(worker_id, status="XATO (404)", err=err_msg)
             elif e.code == 429:
                 cooldowns[chosen_model] = time.time() + 15
-                set_status(worker_id, status="LIMIT (429)", err="So'rov limiti to'ldi")
+                set_status(worker_id, status="LIMIT (429)", err=err_msg)
             elif e.code == 503:
                 cooldowns[chosen_model] = time.time() + 3
-                set_status(worker_id, status="BAND (503)", err="Server band")
+                set_status(worker_id, status="BAND (503)", err=err_msg)
             else:
                 cooldowns[chosen_model] = time.time() + 3
-                set_status(worker_id, status=f"HTTP {e.code}", err=str(e.reason))
+                set_status(worker_id, status=f"HTTP {e.code}", err=err_msg)
 
         except Exception as e:
             work_queue.put(row_id)
-            set_status(worker_id, status="XATO", err=str(e))
+            err_msg = str(e).replace("\n", " ")[:180]
+            print(f"[XATO] [{prov_label} | {worker_id} | {chosen_model}] -> {err_msg}", flush=True)
+            set_status(worker_id, status="XATO", err=err_msg)
             time.sleep(0.5)
         finally:
             work_queue.task_done()
