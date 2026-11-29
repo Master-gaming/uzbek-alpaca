@@ -9,9 +9,9 @@ import urllib.error
 
 # ================= YOQISH / O'CHIRISH (True = Yoniq, False = O'chiq) =================
 USE_RELAY_GPT = True    # Codex Relay (gpt-6-luna)
-USE_FREEMODEL = False   # FreeModel (https://freemodel.in/v1)
+USE_FREEMODEL = True   # FreeModel (https://freemodel.in/v1)
 USE_GEMINI    = True    # Google Gemini
-USE_GROQ      = False   # Groq (Qwen / GPT-OSS)
+USE_GROQ      = True   # Groq (Qwen / GPT-OSS)
 # =====================================================================================
 
 # ================= API KALITLAR (GitHub Secrets'dan o'qiladi) =================
@@ -35,7 +35,7 @@ SOURCE_JSON = os.path.join(BASE_DIR, "qolgan_en.json")
 OUTPUT_JSON = os.path.join(BASE_DIR, "alpaca_gpt4_uz.json")
 
 PRINT_EVERY     = 10                  # Har 10 ta tarjimada jadval chiqaradi
-SAVE_EVERY      = 100                 # Har 100 ta tarjimada JSON'ga saqlaydi
+SAVE_EVERY      = 100                 # Har 100 ta tarjimada fonda JSON'ga saqlaydi
 MAX_RUN_SECONDS = 5 * 3600 + 35 * 60  # 5 soat 35 daqiqada xavfsiz to'xtaydi
 # ===========================================================
 
@@ -48,6 +48,7 @@ QOIDALAR:
 5. Ortiqcha gap qo‘shma, faqat toza JSON qaytar: {"instruction":"...","input":"...","output":"..."}"""
 
 lock = threading.Lock()
+save_lock = threading.Lock()
 stop_event = threading.Event()
 
 work_queue = queue.Queue()
@@ -62,18 +63,17 @@ worker_stats = {}
 
 
 def set_status(worker_id: str, model: str = None, status: str = None, err: str = None):
-    with lock:
-        st = worker_stats[worker_id]
-        if model is not None:
-            st["model"] = model
-        if status is not None:
-            st["status"] = status
-        if err is not None:
-            st["err"] = err[:38]
+    st = worker_stats[worker_id]
+    if model is not None:
+        st["model"] = model
+    if status is not None:
+        st["status"] = status
+    if err is not None:
+        st["err"] = err[:38]
 
 
-def print_dashboard():
-    """Lock ichida chaqiriladi."""
+def build_dashboard_text() -> str:
+    """Lock ichida faqat matn yig'adi (print lockdan tashqarida bo'ladi)."""
     done_total = len(translated_list)
     left_total = len(remaining_dict)
     elapsed_min = max((time.time() - start_time) / 60.0, 0.01)
@@ -93,7 +93,7 @@ def print_dashboard():
             f"{idx:<3} | {wid:<10} | {st['model']:<23} | {st['done']:<6} | {st['status']:<18} | {st['err']}"
         )
     lines.append("=" * 98)
-    print("\n".join(lines), flush=True)
+    return "\n".join(lines)
 
 
 def safe_save(path: str, data: list):
@@ -101,6 +101,13 @@ def safe_save(path: str, data: list):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
     os.replace(tmp, path)
+
+
+def bg_save(snap_out: list, snap_rem: list):
+    """Fonda saqlaydi — boshqa ishchilarni umuman to'xtatmaydi."""
+    with save_lock:
+        safe_save(OUTPUT_JSON, snap_out)
+        safe_save(SOURCE_JSON, snap_rem)
 
 
 def extract_json(text: str) -> dict:
@@ -200,12 +207,30 @@ def call_openai_compatible(url: str, api_key: str, model: str, row: dict):
 def worker(provider: str, api_key: str, models: list, worker_id: str, start_idx: int = 0):
     global unsaved_count, session_done
     model_idx = start_idx
-    consecutive_429 = 0
+    # Har bir model uchun alohida kutish taymeri (biri 429 bo'lsa, darhol keyingisiga o'tadi)
+    cooldowns = {m: 0.0 for m in models}
 
     while not stop_event.is_set():
         if time.time() - start_time >= MAX_RUN_SECONDS:
             stop_event.set()
             break
+
+        # Bo'sh (limitda bo'lmagan) modelni tanlash
+        now = time.time()
+        chosen_model = None
+        for _ in range(len(models)):
+            cand = models[model_idx % len(models)]
+            model_idx += 1
+            if now >= cooldowns[cand]:
+                chosen_model = cand
+                break
+
+        # Faqat shu ishchining hamma modellari limitda bo'lsagina kutadi
+        if chosen_model is None:
+            wait_sec = max(min(cooldowns.values()) - now, 0.5)
+            set_status(worker_id, status=f"LIMIT (429) {int(wait_sec)}s")
+            stop_event.wait(timeout=min(wait_sec, 15.0))
+            continue
 
         try:
             row_id = work_queue.get(timeout=2)
@@ -213,28 +238,25 @@ def worker(provider: str, api_key: str, models: list, worker_id: str, start_idx:
             set_status(worker_id, status="TUGADI", err="-")
             break
 
-        with lock:
-            row = remaining_dict.get(row_id)
-
+        row = remaining_dict.get(row_id)
         if row is None:
             work_queue.task_done()
             continue
 
-        model = models[model_idx % len(models)]
-        model_idx += 1
-        set_status(worker_id, model=model, status="ISHLAYAPTI")
+        set_status(worker_id, model=chosen_model, status="ISHLAYAPTI")
 
         try:
             if provider == "gemini":
-                res = call_gemini(api_key, model, row)
+                res = call_gemini(api_key, chosen_model, row)
             elif provider == "groq":
-                res = call_openai_compatible("https://api.groq.com/openai/v1/chat/completions", api_key, model, row)
+                res = call_openai_compatible("https://api.groq.com/openai/v1/chat/completions", api_key, chosen_model, row)
             elif provider == "freemodel":
-                res = call_openai_compatible("https://freemodel.in/v1/chat/completions", api_key, model, row)
+                res = call_openai_compatible("https://freemodel.in/v1/chat/completions", api_key, chosen_model, row)
             else:
-                res = call_openai_compatible("https://codex-relay.codes/v1/chat/completions", api_key, model, row)
+                res = call_openai_compatible("https://codex-relay.codes/v1/chat/completions", api_key, chosen_model, row)
 
-            consecutive_429 = 0
+            snap_out = snap_rem = None
+            dash_text = None
 
             with lock:
                 translated_list.append(res)
@@ -245,14 +267,23 @@ def worker(provider: str, api_key: str, models: list, worker_id: str, start_idx:
                 worker_stats[worker_id]["err"] = "-"
 
                 if unsaved_count >= SAVE_EVERY:
-                    safe_save(OUTPUT_JSON, translated_list)
-                    safe_save(SOURCE_JSON, list(remaining_dict.values()))
                     unsaved_count = 0
+                    snap_out = list(translated_list)
+                    snap_rem = list(remaining_dict.values())
 
                 if session_done % PRINT_EVERY == 0:
-                    print_dashboard()
+                    dash_text = build_dashboard_text()
 
-            time.sleep(0.05 if provider in ("relay", "freemodel") else 1.5)
+            if snap_out is not None:
+                threading.Thread(target=bg_save, args=(snap_out, snap_rem), daemon=True).start()
+
+            if dash_text is not None:
+                print(dash_text, flush=True)
+
+            if provider in ("relay", "freemodel"):
+                time.sleep(0.05)
+            else:
+                time.sleep(0.3)
 
         except urllib.error.HTTPError as e:
             work_queue.put(row_id)
@@ -263,26 +294,22 @@ def worker(provider: str, api_key: str, models: list, worker_id: str, start_idx:
                 set_status(worker_id, status=f"TO'XTADI ({e.code})", err="Balans tugadi")
                 break
             elif e.code == 404:
+                cooldowns[chosen_model] = time.time() + 300
                 set_status(worker_id, status="XATO (404)", err="Model topilmadi")
-                time.sleep(2)
             elif e.code == 429:
-                consecutive_429 += 1
-                wait = 15 if consecutive_429 >= len(models) else 2
-                set_status(worker_id, status=f"LIMIT (429) {wait}s", err="So'rov limiti to'ldi")
-                time.sleep(wait)
-                if consecutive_429 >= len(models):
-                    consecutive_429 = 0
+                cooldowns[chosen_model] = time.time() + 15
+                set_status(worker_id, status="LIMIT (429)", err="So'rov limiti to'ldi")
             elif e.code == 503:
-                set_status(worker_id, status="BAND (503)", err="Server band, kutilmoqda")
-                time.sleep(2)
+                cooldowns[chosen_model] = time.time() + 3
+                set_status(worker_id, status="BAND (503)", err="Server band")
             else:
+                cooldowns[chosen_model] = time.time() + 3
                 set_status(worker_id, status=f"HTTP {e.code}", err=str(e.reason))
-                time.sleep(2)
 
         except Exception as e:
             work_queue.put(row_id)
             set_status(worker_id, status="XATO", err=str(e))
-            time.sleep(1.5)
+            time.sleep(0.5)
         finally:
             work_queue.task_done()
 
@@ -348,16 +375,20 @@ def main():
         return
 
     with lock:
-        print_dashboard()
+        print(build_dashboard_text(), flush=True)
 
     while any(t.is_alive() for t in threads):
         time.sleep(2)
 
-    with lock:
-        safe_save(OUTPUT_JSON, translated_list)
-        safe_save(SOURCE_JSON, list(remaining_dict.values()))
-        print_dashboard()
-        print(f"Saqlandi! JSON'da: {len(translated_list)} ta | Qoldi: {len(remaining_dict)} ta.", flush=True)
+    with save_lock:
+        with lock:
+            snap_out = list(translated_list)
+            snap_rem = list(remaining_dict.values())
+            final_dash = build_dashboard_text()
+        safe_save(OUTPUT_JSON, snap_out)
+        safe_save(SOURCE_JSON, snap_rem)
+        print(final_dash, flush=True)
+        print(f"Saqlandi! JSON'da: {len(snap_out)} ta | Qoldi: {len(snap_rem)} ta.", flush=True)
 
 
 if __name__ == "__main__":
